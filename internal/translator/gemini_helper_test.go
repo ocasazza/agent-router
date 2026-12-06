@@ -120,6 +120,80 @@ func TestOpenAIMessagesToGeminiContents(t *testing.T) {
 				},
 			},
 		},
+		{
+			// Vertex rejects a user content whose functionResponse parts are
+			// followed by text ("Requests ending with a model turn are not
+			// supported"), so user text after tool results is its own content.
+			name: "tool-results-then-user-text",
+			messages: []openai.ChatCompletionMessageParamUnion{
+				{
+					OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    openai.ChatMessageRoleUser,
+						Content: openai.StringOrUserRoleContentUnion{Value: "Read a.txt"},
+					},
+				},
+				{
+					OfAssistant: &openai.ChatCompletionAssistantMessageParam{
+						Role: openai.ChatMessageRoleAssistant,
+						ToolCalls: []openai.ChatCompletionMessageToolCallParam{
+							{
+								ID: ptr.To("tool_call_1"),
+								Function: openai.ChatCompletionMessageToolCallFunctionParam{
+									Name:      "read",
+									Arguments: "{\"path\":\"a.txt\"}",
+								},
+								Type: openai.ChatCompletionMessageToolCallTypeFunction,
+							},
+						},
+					},
+				},
+				{
+					OfTool: &openai.ChatCompletionToolMessageParam{
+						ToolCallID: "tool_call_1",
+						Content:    openai.ContentUnion{Value: "hello"},
+					},
+				},
+				{
+					OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    openai.ChatMessageRoleUser,
+						Content: openai.StringOrUserRoleContentUnion{Value: "<system-reminder>plan mode</system-reminder>"},
+					},
+				},
+			},
+			expectedContents: []genai.Content{
+				{
+					Role:  genai.RoleUser,
+					Parts: []*genai.Part{{Text: "Read a.txt"}},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{
+							FunctionCall: &genai.FunctionCall{
+								Name: "read",
+								Args: map[string]any{"path": "a.txt"},
+							},
+							ThoughtSignature: dummyThoughtSignature,
+						},
+					},
+				},
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{
+							FunctionResponse: &genai.FunctionResponse{
+								Name:     "read",
+								Response: map[string]any{"output": "hello"},
+							},
+						},
+					},
+				},
+				{
+					Role:  genai.RoleUser,
+					Parts: []*genai.Part{{Text: "<system-reminder>plan mode</system-reminder>"}},
+				},
+			},
+		},
 	}
 
 	for _, tc := range tests {

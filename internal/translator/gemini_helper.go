@@ -93,6 +93,13 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid user message: %w", err)
 			}
+			// Vertex rejects a content whose functionResponse parts are followed
+			// by text ("Requests ending with a model turn are not supported"):
+			// tool results end their own user content before user text joins.
+			if n := len(gcpParts); n > 0 && gcpParts[n-1].FunctionResponse != nil {
+				gcpContents = append(gcpContents, genai.Content{Role: genai.RoleUser, Parts: gcpParts})
+				gcpParts = nil
+			}
 			gcpParts = append(gcpParts, parts...)
 		case msgUnion.OfTool != nil:
 			msg := msgUnion.OfTool
