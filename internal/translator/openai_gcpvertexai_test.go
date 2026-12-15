@@ -953,6 +953,41 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseHeaders(t *testin
 	}
 }
 
+// stripSyntheticEnvelope drops the response id/created from a translated
+// body so table fixtures can keep asserting the translated content only.
+// The table fixtures predate the envelope; its synthesis is asserted by
+// TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_SyntheticResponseEnvelope.
+func stripSyntheticEnvelope(_ *testing.T, raw []byte) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	var bdy map[string]any
+	if err := json.Unmarshal(raw, &bdy); err == nil {
+		delete(bdy, "id")
+		delete(bdy, "created")
+		return bdy
+	}
+	// Streaming bodies are SSE: compare the events as parsed objects so key
+	// order does not matter, with the synthesized envelope fields dropped.
+	var events []any
+	for _, line := range bytes.Split(bytes.TrimRight(raw, "\n"), []byte("\n")) {
+		rest, ok := strings.CutPrefix(string(line), "data: ")
+		if !ok {
+			events = append(events, string(line))
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(rest), &obj); err != nil {
+			events = append(events, rest)
+			continue
+		}
+		delete(obj, "id")
+		delete(obj, "created")
+		events = append(events, obj)
+	}
+	return map[string]any{"sse": events}
+}
+
 func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseBody(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -998,7 +1033,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseBody(t *testing.T
 			}`,
 			endOfStream:   true,
 			wantError:     false,
-			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "353"}},
+			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "427"}},
 			wantBodyMut: []byte(`{
     "choices": [
         {
@@ -1068,7 +1103,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseBody(t *testing.T
 			}`,
 			endOfStream:   true,
 			wantError:     false,
-			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "515"}},
+			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "589"}},
 			wantBodyMut: []byte(`{
     "choices": [
         {
@@ -1113,7 +1148,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseBody(t *testing.T
 			body:           `{}`,
 			endOfStream:    true,
 			wantError:      false,
-			wantHeaderMut:  []internalapi.Header{{contentLengthHeaderName, "28"}},
+			wantHeaderMut:  []internalapi.Header{{contentLengthHeaderName, "102"}},
 			wantBodyMut:    []byte(`{"object":"chat.completion"}`),
 			wantTokenUsage: tokenUsageFrom(0, -1, -1, 0, 0, -1),
 		},
@@ -1168,7 +1203,7 @@ data: [DONE]
 			}`,
 			endOfStream:   true,
 			wantError:     false,
-			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "306"}},
+			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "380"}},
 			wantBodyMut: []byte(`{
     "choices": [
         {
@@ -1230,7 +1265,7 @@ data: [DONE]
 }`,
 			endOfStream:   true,
 			wantError:     false,
-			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "418"}},
+			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "492"}},
 			wantBodyMut: []byte(`{
     "choices": [
         {
@@ -1297,7 +1332,7 @@ data: [DONE]
 			}`,
 			endOfStream:   true,
 			wantError:     false,
-			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "402"}},
+			wantHeaderMut: []internalapi.Header{{contentLengthHeaderName, "476"}},
 			wantBodyMut: []byte(`{
     "choices": [
         {
@@ -1390,7 +1425,7 @@ data: [DONE]
 				t.Errorf("HeaderMutation mismatch (-want +got):\n%s", diff)
 			}
 
-			if diff := cmp.Diff(tc.wantBodyMut, bodyMut, bodyMutTransformer(t)); diff != "" {
+			if diff := cmp.Diff(stripSyntheticEnvelope(t, tc.wantBodyMut), stripSyntheticEnvelope(t, bodyMut)); diff != "" {
 				t.Errorf("BodyMutation mismatch (-want +got):\n%s", diff)
 			}
 
@@ -1989,8 +2024,59 @@ data: {"candidates": [
 
 	for idx, chunk := range chatCompletionChunks {
 		chunk.Choices[0].Delta.ToolCalls[0].ID = ptr.To("123")
-		require.Equal(t, chunk, expectedChatCompletionChunks[idx])
+		// The envelope id/created are synthesized for upstreams that provide
+		// neither; compare the rest and assert the envelope separately.
+		expected := expectedChatCompletionChunks[idx]
+		expected.ID = chunk.ID
+		expected.Created = chunk.Created
+		require.Equal(t, chunk, expected)
 	}
+	require.NotEmpty(t, chatCompletionChunks[0].ID)
+	require.NotZero(t, chatCompletionChunks[0].Created)
+}
+
+// TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_SyntheticResponseEnvelope tests that a
+// response from an upstream providing no responseId and no createTime (the
+// Vertex MaaS open-model endpoints) still carries the OpenAI envelope, and
+// that one synthesized id covers every chunk of the stream.
+func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_SyntheticResponseEnvelope(t *testing.T) {
+	translator := NewChatCompletionOpenAIToGCPVertexAITranslator("gemma-4-26b-a4b-it-maas").(*openAIToGCPVertexAITranslatorV1ChatCompletion)
+
+	req := &openai.ChatCompletionRequest{Model: "gemma-4-26b-a4b-it", Stream: true}
+	reqBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, _, err = translator.RequestBody(reqBody, req, true)
+	require.NoError(t, err)
+
+	// Non-streaming response without responseId/createTime.
+	translatorNonStream := NewChatCompletionOpenAIToGCPVertexAITranslator("gemma-4-26b-a4b-it-maas").(*openAIToGCPVertexAITranslatorV1ChatCompletion)
+	_, respBody, _, _, err := translatorNonStream.ResponseBody(nil, bytes.NewReader([]byte(`{
+		"candidates": [{"content": {"parts": [{"text": "Hello"}], "role": "model"}, "finishReason": "STOP"}],
+		"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15}
+	}`)), true, nil)
+	require.NoError(t, err)
+	var complete map[string]any
+	require.NoError(t, json.Unmarshal(respBody, &complete))
+	require.Regexp(t, `^chatcmpl-`, complete["id"])
+	require.Greater(t, complete["created"], float64(0))
+
+	// Streaming: every chunk of the completion shares one synthesized id.
+	_, streamBody, _, _, err := translator.ResponseBody(nil, bytes.NewReader([]byte(`data: {"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}
+
+data: {"candidates":[{"content":{"parts":[{"text":"."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}
+
+data: [DONE]
+`)), true, nil)
+	require.NoError(t, err)
+	chunks := getChatCompletionResponseChunk(streamBody)
+	require.Len(t, chunks, 3) // two content chunks plus the usage chunk
+	ids := make(map[string]struct{}, len(chunks))
+	for _, chunk := range chunks {
+		require.Regexp(t, `^chatcmpl-`, chunk.ID)
+		require.NotZero(t, chunk.Created)
+		ids[chunk.ID] = struct{}{}
+	}
+	require.Len(t, ids, 1)
 }
 
 // TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_StreamingToolCallWithSignature tests that

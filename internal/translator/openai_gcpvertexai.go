@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/genai"
@@ -88,6 +89,14 @@ type openAIToGCPVertexAITranslatorV1ChatCompletion struct {
 	// longer carries the functionCall part, so the finish_reason must be derived
 	// from the whole stream, not just the current chunk.
 	streamedToolCall bool
+	// responseID/responseCreated fill the OpenAI response envelope when the
+	// upstream (Vertex MaaS open-model endpoints) returns no responseId and
+	// no createTime: the OpenAI contract requires both, and strict clients
+	// (the openai SDK, pydantic-ai) fail to parse their absence. One
+	// synthetic id covers every chunk of the stream, matching OpenAI chunk
+	// semantics.
+	responseID      string
+	responseCreated time.Time
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -235,9 +244,10 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) handleStreamingResponse(
 			// Convert usage to pointer if available.
 			usage := ptr.To(geminiUsageToOpenAIUsage(chunk.UsageMetadata))
 
+			chunkID, chunkCreated := o.responseEnvelope(chunk.ResponseID, chunk.CreateTime)
 			usageChunk := &openai.ChatCompletionResponseChunk{
-				ID:      chunk.ResponseID,
-				Created: openai.JSONUNIXTime(chunk.CreateTime),
+				ID:      chunkID,
+				Created: chunkCreated,
 				Object:  "chat.completion.chunk",
 				Choices: []openai.ChatCompletionResponseChunkChoice{},
 				// usage is nil for all chunks other than the last chunk
@@ -477,9 +487,10 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) convertGCPChunkToOpenAI(
 		choices = []openai.ChatCompletionResponseChunkChoice{}
 	}
 
+	chunkID, chunkCreated := o.responseEnvelope(chunk.ResponseID, chunk.CreateTime)
 	return &openai.ChatCompletionResponseChunk{
-		ID:      chunk.ResponseID,
-		Created: openai.JSONUNIXTime(chunk.CreateTime),
+		ID:      chunkID,
+		Created: chunkCreated,
 		Object:  "chat.completion.chunk",
 		Choices: choices,
 		// usage is nil for all chunks other than the last chunk
@@ -586,6 +597,26 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) applyVendorSpecificField
 	}
 }
 
+// responseEnvelope returns the id and created timestamp to emit for this
+// response: the upstream's own values when it provides them, else one
+// synthetic pair for the whole response. Vertex MaaS open-model endpoints
+// return neither, and the OpenAI contract requires both.
+func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) responseEnvelope(
+	upstreamID string, upstreamCreated time.Time,
+) (string, openai.JSONUNIXTime) {
+	if o.responseID == "" {
+		o.responseID = upstreamID
+		o.responseCreated = upstreamCreated
+		if o.responseID == "" {
+			o.responseID = "chatcmpl-" + uuid.New().String()
+		}
+		if o.responseCreated.IsZero() {
+			o.responseCreated = time.Now()
+		}
+	}
+	return o.responseID, openai.JSONUNIXTime(o.responseCreated)
+}
+
 func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) geminiResponseToOpenAIMessage(gcr *genai.GenerateContentResponse, responseModel string) (*openai.ChatCompletionResponse, error) {
 	// Convert candidates to OpenAI choices.
 	choices, err := geminiCandidatesToOpenAIChoices(gcr.Candidates, o.responseMode)
@@ -593,13 +624,15 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) geminiResponseToOpenAIMe
 		return nil, fmt.Errorf("error converting choices: %w", err)
 	}
 
+	respID, respCreated := o.responseEnvelope(gcr.ResponseID, gcr.CreateTime)
+
 	// Set up the OpenAI response.
 	openaiResp := &openai.ChatCompletionResponse{
-		ID:      gcr.ResponseID,
+		ID:      respID,
 		Model:   responseModel,
 		Choices: choices,
 		Object:  "chat.completion",
-		Created: openai.JSONUNIXTime(gcr.CreateTime),
+		Created: respCreated,
 		Usage:   geminiUsageToOpenAIUsage(gcr.UsageMetadata),
 	}
 
